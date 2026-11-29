@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/yuin/gopher-lua/pm"
+	"github.com/pixel2175/gopher-lua/pm"
 )
 
 type LValueType int

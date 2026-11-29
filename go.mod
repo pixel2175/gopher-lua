@@ -1,4 +1,4 @@
-module github.com/yuin/gopher-lua
+module github.com/pixel2175/gopher-lua
 
 go 1.23
 
