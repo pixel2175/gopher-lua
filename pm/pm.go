@@ -2,9 +2,10 @@
 package pm
 
 import (
+	"bytes"
 	"fmt"
+	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 const (
@@ -13,7 +14,10 @@ const (
 	maxRecursionLevel = 1000000
 )
 
-const maxCachedPatterns = 1024
+const (
+	maxCachedPatterns   = 1024
+	maxCachedPatternLen = 256
+)
 
 /* Error {{{ */
 
@@ -174,12 +178,13 @@ const (
 	opChar opCode = iota
 	opMatch
 	opTailMatch
-	opJmp
 	opSplit
 	opSave
 	opPSave
 	opBrace
 	opNumber
+	opMax
+	opMin
 )
 
 type inst struct {
@@ -247,17 +252,15 @@ func (pn *singleClass) Matches(ch int) bool {
 }
 
 type setClass struct {
-	IsNot   bool
-	Classes []class
-	lookup  [256]bool
+	IsNot  bool
+	lookup [4]uint64
 }
 
 func (pn *setClass) Matches(ch int) bool {
-    if ch < 0 || ch >= len(pn.lookup) {
-        return pn.IsNot
-    }
-
-    return pn.lookup[ch] != pn.IsNot
+	if ch < 0 || ch > 255 {
+		return pn.IsNot
+	}
+	return (pn.lookup[ch>>6]&(1<<uint(ch&63)) != 0) != pn.IsNot
 }
 
 type rangeClass struct {
@@ -342,7 +345,8 @@ func parseClass(sc *scanner, allowset bool) class {
 }
 
 func parseClassSet(sc *scanner) class {
-	set := &setClass{false, []class{}, [256]bool{}}
+	set := &setClass{}
+	var classes []class
 	if sc.Peek() == '^' {
 		set.IsNot = true
 		sc.Next()
@@ -356,38 +360,37 @@ func parseClassSet(sc *scanner) class {
 		case EOS:
 			panic(newError(sc.CurrentPos(), "unexpected EOS"))
 		case ']':
-			if len(set.Classes) > 0 {
+			if len(classes) > 0 {
 				sc.Next()
 				goto exit
 			}
 			fallthrough
 		case '-':
-			if len(set.Classes) > 0 {
+			if len(classes) > 0 {
 				sc.Next()
 				isrange = true
 				continue
 			}
 			fallthrough
 		default:
-			set.Classes = append(set.Classes, parseClass(sc, false))
+			classes = append(classes, parseClass(sc, false))
 		}
 		if isrange {
-			begin := set.Classes[len(set.Classes)-2]
-			end := set.Classes[len(set.Classes)-1]
-			set.Classes = set.Classes[0 : len(set.Classes)-2]
-			set.Classes = append(set.Classes, &rangeClass{begin, end})
+			begin := classes[len(classes)-2]
+			end := classes[len(classes)-1]
+			classes = append(classes[:len(classes)-2], &rangeClass{begin, end})
 			isrange = false
 		}
 	}
 exit:
 	if isrange {
-		set.Classes = append(set.Classes, &charClass{'-'})
+		classes = append(classes, &charClass{'-'})
 	}
 
-	for ch := range set.lookup {
-		for _, class := range set.Classes {
-			if class.Matches(ch) {
-				set.lookup[ch] = true
+	for ch := 0; ch < 256; ch++ {
+		for _, cl := range classes {
+			if cl.Matches(ch) {
+				set.lookup[ch>>6] |= 1 << uint(ch&63)
 				break
 			}
 		}
@@ -499,19 +502,11 @@ func compilePattern(p pattern, ps ...*iptr) []inst {
 		idx := len(ptr.insts)
 		switch pat.Type {
 		case '*':
-			ptr.insts = append(ptr.insts,
-				inst{opSplit, nil, idx + 1, idx + 3},
-				inst{opChar, pat.Class, -1, -1},
-				inst{opJmp, nil, idx, -1})
+			ptr.insts = append(ptr.insts, inst{opMax, pat.Class, 0, -1})
 		case '+':
-			ptr.insts = append(ptr.insts,
-				inst{opChar, pat.Class, -1, -1},
-				inst{opSplit, nil, idx, idx + 2})
+			ptr.insts = append(ptr.insts, inst{opMax, pat.Class, 1, -1})
 		case '-':
-			ptr.insts = append(ptr.insts,
-				inst{opSplit, nil, idx + 3, idx + 1},
-				inst{opChar, pat.Class, -1, -1},
-				inst{opJmp, nil, idx, -1})
+			ptr.insts = append(ptr.insts, inst{opMin, pat.Class, 0, -1})
 		case '?':
 			ptr.insts = append(ptr.insts,
 				inst{opSplit, nil, idx + 1, idx + 2},
@@ -540,37 +535,42 @@ func compilePattern(p pattern, ps ...*iptr) []inst {
 	return ptr.insts
 }
 
+// Cache holds compiled patterns. The zero value is ready to use.
 type Cache struct {
-	m sync.Map
-	n int32
+	mu sync.RWMutex
+	m  map[string]*compiled
 }
 
 func (c *Cache) getCompiled(p string) *compiled {
 	if c != nil {
-		if v, ok := c.m.Load(p); ok {
-			return v.(*compiled)
+		c.mu.RLock()
+		cp := c.m[p]
+		c.mu.RUnlock()
+		if cp != nil {
+			return cp
 		}
 	}
 	pat := parsePattern(newScanner([]byte(p)), true)
-	insts := compilePattern(pat)
+	built := compilePattern(pat)
+	insts := make([]inst, len(built))
+	copy(insts, built)
 	ncap := 0
 	for _, in := range insts {
 		switch in.OpCode {
 		case opSave:
-			if in.Operand1+1 > ncap {
-				ncap = in.Operand1 + 1
-			}
+			ncap = max(ncap, in.Operand1+1)
 		case opPSave:
-			if in.Operand1+2 > ncap {
-				ncap = in.Operand1 + 2
-			}
+			ncap = max(ncap, in.Operand1+2)
 		}
 	}
 	cp := &compiled{insts, pat.MustHead, ncap}
-	if c != nil && atomic.LoadInt32(&c.n) < maxCachedPatterns {
-		if _, loaded := c.m.LoadOrStore(p, cp); !loaded {
-			atomic.AddInt32(&c.n, 1)
+	if c != nil && len(p) <= maxCachedPatternLen {
+		c.mu.Lock()
+		if c.m == nil || len(c.m) >= maxCachedPatterns {
+			c.m = make(map[string]*compiled)
 		}
+		c.m[strings.Clone(p)] = cp
+		c.mu.Unlock()
 	}
 	return cp
 }
@@ -578,6 +578,18 @@ func (c *Cache) getCompiled(p string) *compiled {
 /* }}} parse */
 
 /* VM {{{ */
+
+// canContinue reports whether the instructions at pc could match at sp.
+// It is a cheap check that avoids useless recursion.
+func canContinue(src []byte, insts []inst, pc, sp int) bool {
+	for insts[pc].OpCode == opSave {
+		pc++
+	}
+	if insts[pc].OpCode == opChar {
+		return sp < len(src) && insts[pc].Class.Matches(int(src[sp]))
+	}
+	return true
+}
 
 // Simple recursive virtual machine based on the
 // "Regular Expression Matching: the Virtual Machine Approach" (https://swtch.com/~rsc/regexp/regexp2.html)
@@ -587,10 +599,10 @@ func recursiveVM(src []byte, insts []inst, pc, sp, recLevel int, m *MatchData) (
 		panic(newError(_UNKNOWN, "pattern/input too complex"))
 	}
 redo:
-	inst := insts[pc]
-	switch inst.OpCode {
+	in := &insts[pc]
+	switch in.OpCode {
 	case opChar:
-		if sp >= len(src) || !inst.Class.Matches(int(src[sp])) {
+		if sp >= len(src) || !in.Class.Matches(int(src[sp])) {
 			return false, sp
 		}
 		pc++
@@ -600,33 +612,55 @@ redo:
 		return true, sp
 	case opTailMatch:
 		return sp >= len(src), sp
-	case opJmp:
-		pc = inst.Operand1
-		goto redo
 	case opSplit:
-		if ok, nsp := recursiveVM(src, insts, inst.Operand1, sp, recLevel, m); ok {
+		if ok, nsp := recursiveVM(src, insts, in.Operand1, sp, recLevel, m); ok {
 			return true, nsp
 		}
-		pc = inst.Operand2
+		pc = in.Operand2
 		goto redo
+	case opMax:
+		n := sp
+		for n < len(src) && in.Class.Matches(int(src[n])) {
+			n++
+		}
+		for lo := sp + in.Operand1; n >= lo; n-- {
+			if !canContinue(src, insts, pc+1, n) {
+				continue
+			}
+			if ok, nsp := recursiveVM(src, insts, pc+1, n, recLevel, m); ok {
+				return true, nsp
+			}
+		}
+		return false, sp
+	case opMin:
+		for n := sp; ; n++ {
+			if canContinue(src, insts, pc+1, n) {
+				if ok, nsp := recursiveVM(src, insts, pc+1, n, recLevel, m); ok {
+					return true, nsp
+				}
+			}
+			if n >= len(src) || !in.Class.Matches(int(src[n])) {
+				return false, sp
+			}
+		}
 	case opSave:
-		s := m.setCapture(inst.Operand1, sp)
+		s := m.setCapture(in.Operand1, sp)
 		if ok, nsp := recursiveVM(src, insts, pc+1, sp, recLevel, m); ok {
 			return true, nsp
 		}
-		m.restoreCapture(inst.Operand1, s)
+		m.restoreCapture(in.Operand1, s)
 		return false, sp
 	case opPSave:
-		m.addPosCapture(inst.Operand1, sp+1)
+		m.addPosCapture(in.Operand1, sp+1)
 		pc++
 		goto redo
 	case opBrace:
-		if sp >= len(src) || int(src[sp]) != inst.Operand1 {
+		if sp >= len(src) || int(src[sp]) != in.Operand1 {
 			return false, sp
 		}
 		count := 1
 		for sp = sp + 1; sp < len(src); sp++ {
-			if int(src[sp]) == inst.Operand2 {
+			if int(src[sp]) == in.Operand2 {
 				count--
 			}
 			if count == 0 {
@@ -634,21 +668,19 @@ redo:
 				sp++
 				goto redo
 			}
-			if int(src[sp]) == inst.Operand1 {
+			if int(src[sp]) == in.Operand1 {
 				count++
 			}
 		}
 		return false, sp
 	case opNumber:
-		idx := inst.Operand1 * 2
+		idx := in.Operand1 * 2
 		if idx >= m.CaptureLength()-1 {
 			panic(newError(_UNKNOWN, "invalid capture index"))
 		}
 		capture := src[m.Capture(idx):m.Capture(idx+1)]
-		for i := 0; i < len(capture); i++ {
-			if i+sp >= len(src) || capture[i] != src[i+sp] {
-				return false, sp
-			}
+		if !bytes.HasPrefix(src[sp:], capture) {
+			return false, sp
 		}
 		pc++
 		sp += len(capture)
@@ -676,9 +708,23 @@ func (c *Cache) Find(p string, src []byte, offset, limit int) (matches []*MatchD
 		}
 	}()
 	cp := c.getCompiled(p)
+	// if the pattern starts with a literal byte, jump straight to it
+	first := -1
+	if !cp.mustHead && len(cp.insts) > 1 && cp.insts[1].OpCode == opChar {
+		if cc, ok := cp.insts[1].Class.(*charClass); ok {
+			first = cc.Ch
+		}
+	}
 	matches = []*MatchData{}
 	m := &MatchData{make([]uint32, 0, cp.ncap)}
 	for sp := offset; sp <= len(src); {
+		if first >= 0 {
+			i := bytes.IndexByte(src[sp:], byte(first))
+			if i < 0 {
+				break
+			}
+			sp += i
+		}
 		m.captures = m.captures[:0]
 		ok, nsp := recursiveVM(src, cp.insts, 0, sp, 0, m)
 		sp++
@@ -687,9 +733,12 @@ func (c *Cache) Find(p string, src []byte, offset, limit int) (matches []*MatchD
 				sp = nsp
 			}
 			matches = append(matches, m)
+			if len(matches) == limit {
+				break
+			}
 			m = &MatchData{make([]uint32, 0, cp.ncap)}
 		}
-		if len(matches) == limit || cp.mustHead {
+		if cp.mustHead {
 			break
 		}
 	}
