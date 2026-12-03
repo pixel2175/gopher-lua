@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -324,11 +325,14 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 		return n
 	}
 	errorIfFileIsClosed(L, file)
+
 	if L.GetTop() == idx-1 {
 		L.Push(LString("*l"))
 	}
-	var err error
+
 	top := L.GetTop()
+	var err error
+
 	for i := idx; i <= top; i++ {
 		switch lv := L.Get(i).(type) {
 		case LNumber:
@@ -339,8 +343,12 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 					L.Push(LNil)
 					goto normalreturn
 				}
+				if err != nil {
+					goto errreturn
+				}
 				file.reader.UnreadByte()
 			}
+
 			var buf []byte
 			var iseof bool
 			buf, err, iseof = readBufioSize(file.reader, size)
@@ -352,11 +360,13 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 				goto errreturn
 			}
 			L.Push(LString(string(buf)))
+
 		case LString:
 			options := L.CheckString(i)
 			if len(options) > 0 && options[0] != '*' {
 				L.ArgError(2, "invalid options:"+options)
 			}
+
 			for _, opt := range options[1:] {
 				switch opt {
 				case 'n':
@@ -370,17 +380,15 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 						goto errreturn
 					}
 					L.Push(v)
+
 				case 'a':
-					var buf []byte
-					buf, err = io.ReadAll(file.reader)
-					if err == io.EOF {
-						L.Push(emptyLString)
-						goto normalreturn
-					}
+					var builder strings.Builder
+					_, err = io.Copy(&builder, file.reader)
 					if err != nil {
 						goto errreturn
 					}
-					L.Push(LString(string(buf)))
+					L.Push(LString(builder.String()))
+
 				case 'l':
 					var buf []byte
 					var iseof bool
@@ -393,21 +401,24 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 						goto errreturn
 					}
 					L.Push(LString(string(buf)))
+
 				default:
 					L.ArgError(2, "invalid options:"+string(opt))
 				}
 			}
 		}
 	}
+
 normalreturn:
 	return L.GetTop() - top
 
 errreturn:
 	L.Push(LNil)
 	L.Push(LString(err.Error()))
-	L.Push(LNumber(1)) // C-Lua compatibility: Original Lua pushes errno to the stack
+	L.Push(LNumber(1))
 	return 3
 }
+
 
 var fileSeekOptions = []string{"set", "cur", "end"}
 
