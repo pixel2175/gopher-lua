@@ -249,15 +249,15 @@ func (pn *singleClass) Matches(ch int) bool {
 type setClass struct {
 	IsNot   bool
 	Classes []class
+	lookup  [256]bool
 }
 
 func (pn *setClass) Matches(ch int) bool {
-	for _, class := range pn.Classes {
-		if class.Matches(ch) {
-			return !pn.IsNot
-		}
-	}
-	return pn.IsNot
+    if ch < 0 || ch >= len(pn.lookup) {
+        return pn.IsNot
+    }
+
+    return pn.lookup[ch] != pn.IsNot
 }
 
 type rangeClass struct {
@@ -342,7 +342,7 @@ func parseClass(sc *scanner, allowset bool) class {
 }
 
 func parseClassSet(sc *scanner) class {
-	set := &setClass{false, []class{}}
+	set := &setClass{false, []class{}, [256]bool{}}
 	if sc.Peek() == '^' {
 		set.IsNot = true
 		sc.Next()
@@ -382,6 +382,15 @@ func parseClassSet(sc *scanner) class {
 exit:
 	if isrange {
 		set.Classes = append(set.Classes, &charClass{'-'})
+	}
+
+	for ch := range set.lookup {
+		for _, class := range set.Classes {
+			if class.Matches(ch) {
+				set.lookup[ch] = true
+				break
+			}
+		}
 	}
 
 	return set
